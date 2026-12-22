@@ -27,6 +27,9 @@ parameters:
 - name: envToDeploy
   type: string
   default: ''
+- name: recordForSbomSearch
+  type: boolean
+  default: true
 
 
 jobs:
@@ -79,6 +82,14 @@ jobs:
               azureSubscription: ${{ parameters.azureSubscription }}
               appName: ${{ upper(parameters.serviceName) }}
               imageName: ${{ parameters.acrName }}.azurecr.io/${{ parameters.registryName }}:${{ parameters.imageTag }}
+          # Notes what was deployed where for SBOM search (dev4 is noted by the main build). Needs no Azure access: see docs/sbom.md.
+          - ${{ if and(eq(parameters.recordForSbomSearch, true), in(lower(parameters.envToDeploy), 'tst', 'preprod', 'prod')) }}:
+            - template: templates/sbom-record.yaml
+              parameters:
+                tag: ${{ parameters.envToDeploy }}
+                repositoryName: ${{ parameters.registryName }}
+                imageTag: ${{ parameters.imageTag }}
+
 
 - ${{ if and(eq(parameters.runAutomationTests, true), eq(parameters.targetEnvironment, 'tst')) }}:
   - job: RunAutomationTest

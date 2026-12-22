@@ -72,6 +72,13 @@ parameters:
 - name: buildConfiguration
   type: string
   default: 'Release'
+# Who owns this repository, such as epr-platform: shown in SBOM search results. See docs/sbom.md.
+- name: teamId
+  type: string
+  default: ''
+- name: recordForSbomSearch
+  type: boolean
+  default: true
 
 resources:
   repositories:
@@ -157,6 +164,14 @@ stages:
               azureContainerRegistryName: ${{ parameters.acrAzureContainerRegistryName }}
               repositoryName: ${{ parameters.acrRepositoryName }}
               branchName: ${{ parameters.branchName }}
+          - ${{ if eq(parameters.recordForSbomSearch, true) }}:
+            - template: templates/sbom-record.yaml
+              parameters:
+                tag: latest
+                repositoryName: ${{ parameters.acrRepositoryName }}
+                imageTag: 'main-$(Build.BuildNumber)'
+                teamId: ${{ parameters.teamId }}
+                condition: and(succeeded(), eq(variables['branchName'], 'main'))
 
       - job: BuildAndPushSQLMigrationDockerImage
         displayName: Build and Push Docker Image - Migration Script
@@ -188,6 +203,12 @@ stages:
               registryName: ${{ parameters.acrRepositoryName }}
               serviceName: ${{ parameters.serviceName }}
               targetEnvironment: 'development'
+          - ${{ if eq(parameters.recordForSbomSearch, true) }}:
+            - template: templates/sbom-record.yaml
+              parameters:
+                tag: dev4
+                repositoryName: ${{ parameters.acrRepositoryName }}
+                imageTag: 'main-$(Build.BuildNumber)'
 
       - job: DeployToDev4Regulators
         displayName: Deploy Latest Main to Dev4 Regulators App

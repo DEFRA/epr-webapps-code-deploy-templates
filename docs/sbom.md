@@ -8,45 +8,41 @@ It mirrors the [CDP SBOM explorer](https://github.com/DEFRA/cdp-sbom-explorer-ba
 
 ## Constraints
 
-- **No new infrastructure.** Everything is stored in the existing dev storage account `devrwdinfsa1401`. The search is a container each engineer runs locally, using the storage key their Azure login can fetch (`sbom-search` in epr-platform).
-- **Only the dev container registry matters.** Every image that runs anywhere was built into the dev ACR `devrwdinfac1401` and copied up with `az acr import`, keeping its tag and digest. So an image's SBOM can always be made from the dev ACR.
-- **Nothing in the DEFRA tenant (preprod, prod) needs access to anything in the defradev tenant.** Preprod and prod deploys run on SSV5 agents with their own service connections, which have no permissions in defradev.
-- **SBOM work must never fail a build or deploy.**
+- **No new infrastructure.** Everything is stored in the existing dev storage account `devrwdinfsa1401`. The search is a container each engineer runs locally (`sbom-search` in epr-platform).
+- **Only the dev container registry matters.** Every image that runs anywhere was built into the dev ACR `devrwdinfac1401` and copied up with `az acr import`, keeping its tag and digest. So any image's SBOM can be made from the dev ACR.
+- **Nothing in the DEFRA tenant (preprod, prod) needs access to anything in the defradev tenant.** Preprod and prod deploys run on SSV5 agents with their own service connections.
+- **SBOM work must never fail or slow down a build or deploy.**
 
 ## How it fits together
 
 ```
- main build (dev)                deploy (any environment)            daily, on a dev agent
- ────────────────                ────────────────────────            ─────────────────────
- build image                     deploy image                        SBOM recorder pipeline
- Trivy → SBOM → blob   ───┐      publish sbom-deployment artifact    ├─ find deploy runs since last time
- SbomTags "latest" row    │      tag the run "sbom-deployment"       ├─ read their artifacts
- SbomServices team row    │      (no Azure access needed)            ├─ make any missing SBOMs from dev ACR
-                          ▼                │                         └─ write SbomTags rows
-                   devrwdinfsa1401  ◄──────┼─────────────────────────────┘
-                   (blob + tables)         └── Azure DevOps carries the record between tenants
-                          │
-                          ▼
-        sbom-search (local container, storage key): GET /search
+ build and deploy pipelines (any tenant)         SBOM recorder (daily, dev agent)        engineers
+ ───────────────────────────────────────         ────────────────────────────────        ─────────
+ main build ─────────── tag run: latest  ──┐     1. find runs tagged sbom-record         sbom-search
+ dev4 deploy (in build) tag run: dev4    ──┼──►  2. scan images with no SBOM yet  ──►   (local container)
+ tst / preprod / prod   tag run: <env>   ──┘     3. write SbomTags, SbomServices         GET /search
+                        (no Azure access)                    │                               ▲
+                                                             ▼                               │
+                                                    devrwdinfsa1401: sboms, SbomTags, SbomServices
 ```
 
-Azure DevOps is the bridge: it isn't tied to either tenant, every deploy pipeline can publish an artifact, and a dev-side pipeline can read them with `System.AccessToken`.
+Azure DevOps is the bridge between tenants: every pipeline can tag its own run, and a pipeline on the dev side can read those tags with `System.AccessToken`. Only the recorder touches Azure, so it's the only pipeline that needs permissions on the storage account and the dev ACR.
 
-## Storage (already created and backfilled)
+## Storage
 
-All in `devrwdinfsa1401`. Keep these names: the search endpoint reads them.
+All in `devrwdinfsa1401`, created and backfilled with what ran in each environment in December 2026. The search reads these names.
 
 ### Blob container `sboms`
 
 - One blob per image version: `<repository>/<version>/sbom.json.gz`, CycloneDX JSON, gzipped.
-- `<version>` is the image's **build tag**: `<branch>-<BuildNumber>`, e.g. `main-20261215.29`. Every build pushes this tag, it's unique, and it sorts.
-- Blob metadata: `repo` (source repo), `gitSha`, `buildNumber`, `digest`, and `source` (`build`, `deploy` or `backfill`).
+- `<version>` is the image's **build tag**: `<branch>-<BuildNumber>`, such as `main-20261215.29`. Every build pushes this tag, it's unique, and it sorts.
+- Blob metadata: `repo` (source repo), `gitSha`, `buildNumber`, `digest`, and `source` (`recorder`, or `build`, `deploy` or `backfill` for the first SBOMs).
 
 ### Table `SbomTags`: which version each tag points at
 
-| PartitionKey | RowKey | version | deployedTag | digest |
-|---|---|---|---|---|
-| `latest`, `dev4`, `tst`, `preprod`, `prod` | repository | build tag (blob path) | the tag actually deployed, if different | image digest |
+| PartitionKey | RowKey | version | deployedTag | digest | recordedAt |
+|---|---|---|---|---|---|
+| `latest`, `dev4`, `tst`, `preprod`, `prod` | ACR repository | build tag (blob path) | the tag deployed, such as `main-<sha>` | image digest | when the build or deploy happened |
 
 One version per repository per tag, as in CDP. `latest` is the newest main build.
 
@@ -54,99 +50,101 @@ One version per repository per tag, as in CDP. `latest` is the newest main build
 
 | PartitionKey | RowKey | repo | team |
 |---|---|---|---|
-| `service` | repository | source repo | team id |
+| `service` | ACR repository | source repo | team id |
 
 ## Components
 
-### 1. Build: SBOM for every main build
+### 1. Pipelines note what they built or deployed: `templates/sbom-record.yaml`
 
-In `templates/docker.yaml`, after the image is pushed, on `main` builds only (other branches get an SBOM if and when they're deployed, from the recorder):
+A single step that adds two tags to its pipeline run: `sbom-record`, and
+`sbom;tag=<tag>;repo=<ACR repository>;image=<image tag>;at=<unix time>[;team=<team>]`. It needs no service connection or network access, takes no time, and has `continueOnError`.
 
-- `docker save` the image, scan it with Trivy into CycloneDX, gzip, upload.
-- Upsert `SbomTags` `latest` and, if the pipeline sets `teamId`, `SbomServices`. Warn if `teamId` is missing.
-- Runs on the build's own SSV3 agent with the `AZD-RWD-DEV1-APP` service connection and `--auth-mode login`.
-- `continueOnError: true`.
+| Where | Tag | Image tag | When |
+|---|---|---|---|
+| `epr-build-pipeline.yaml`, after the image is pushed | `latest`, with `team` | `main-<BuildNumber>` | main builds only |
+| `epr-build-pipeline.yaml`, after the dev4 deploy | `dev4` | `main-<BuildNumber>` | main builds only |
+| `epr-deployment-pipeline.yaml`, `epr-funcs-deployment-pipeline.yaml`, after the deploy | `tst`, `preprod` or `prod` (from `envToDeploy`) | the deployed tag | those environments only |
 
-New pipeline parameters on `epr-build-pipeline.yaml`: `teamId` (each app sets it), `generateSbom` (default true).
+New parameters:
+- `epr-build-pipeline.yaml`: `teamId` (each app should set it) and `recordForSbomSearch` (default true).
+- The deploy templates: `recordForSbomSearch` (default true).
 
-### 2. Deploys: publish a record, touch nothing
+App pipelines need no other change.
 
-In every deploy template (`epr-deployment-pipeline.yaml`, `epr-funcs-deployment-pipeline.yaml`, and the dev4 deploy in `epr-build-pipeline.yaml`), after a successful deploy:
+Not recorded: manual deploys to dev environments (`envToDeploy: development` doesn't say which one), `preprod2` and `dev15`. dev4 is updated by every main build.
 
-- Write `sbom-deployment.json`: `{ "environment", "repository", "imageTag", "digest"?, "deployedAt" }`. The digest is optional: include it if the deploy's own connection can read it from that environment's ACR cheaply.
-- Publish it as a pipeline artifact named `sbom-deployment` and tag the run `sbom-deployment`.
-- No Azure service connection, so it works unchanged on SSV5 with any environment's connection.
-- `continueOnError: true`.
+### 2. SBOM recorder: `pipelines/sbom-recorder.yaml`
 
-### 3. SBOM recorder: daily, on the dev side
+A scheduled pipeline, daily at 06:00 UTC, on SSV3 with the `AZD-RWD-DEV1-APP` connection:
 
-A new scheduled pipeline in this repo, once a day, on SSV3 with `AZD-RWD-DEV1-APP`:
+1. `scripts/sbom-collect-records.sh` lists runs tagged `sbom-record` through the Azure DevOps REST API and keeps the records made in the last 3 days, oldest first. Runs can wait days for approval before they deploy, so it looks at runs queued up to 30 days earlier and goes by the record's own time.
+2. `scripts/sbom-apply-records.sh` handles each record:
+   - Look up the image's digest in the dev ACR, then the build tag on that digest (`show-metadata` by tag gives the digest; by digest, all its tags).
+   - If that build tag has no stored SBOM, scan the image in the registry with Trivy (`--image-src remote`), take `repo` and `gitSha` from the image's labels, and upload it.
+   - Write the `SbomTags` row and, for a record with a team, the `SbomServices` row.
 
-1. List runs tagged `sbom-deployment` that finished since the last successful recorder run (keep a watermark row in `SbomTags`, e.g. PartitionKey `_recorder`, or use the previous run's start time).
-2. Download each run's `sbom-deployment` artifact. Process oldest first so the newest deploy per repository per environment wins.
-3. Resolve the deployed tag to a stored SBOM:
-   - Look up the digest in the dev ACR (`az acr manifest show-metadata` by tag gives the digest; by digest gives all its tags).
-   - Pick a build tag on that digest (matching `-[0-9]{8}\.[0-9]+$`) whose blob exists.
-   - If none exists, scan the image remotely with Trivy (`--image-src remote`, using `az acr login --expose-token`), take `repo` and `gitSha` from the image labels, and upload with `source=deploy`.
-4. Upsert the `SbomTags` row.
-5. Warn and carry on per record; fail the run only if nothing could be processed.
+Re-recording is harmless, so the 3-day window means a missed day or two catches up by itself. Run it by hand with a longer window if it's been off for longer. A record that fails (image not found, scan failed) is a warning. The run fails only if every record failed.
 
-Idempotent: re-running over the same window changes nothing.
+Main builds aren't scanned in the build: the recorder scans them the next morning like any other image. This keeps Trivy, Docker and Azure access out of every app's build, and gives one place to fix or change how SBOMs are made.
 
-The logic for steps 3 and 4 already exists in `templates/sbom-record-tag.yaml` and `scripts/sbom-backfill.sh` on the `feature/sbom-generation` branch.
+### 3. Search: `sbom-search` in epr-platform
 
-### 4. Search: local container
+A local container: `./run.sh` signs the engineer in to defradev and starts `GET http://localhost:8080/search`, with the same parameters and JSON as CDP's `/search`. It reads the tables on every request and caches parsed SBOMs. It reads storage with the account key, fetched with the engineer's own sign-in, so nothing is deployed and no secret is stored.
 
-`sbom-search` in the epr-platform repo: `./run.sh` starts `GET http://localhost:8080/search`, with the same parameters and JSON as CDP's `/search`. It reads the tables on every request and caches parsed SBOMs. `run.sh` fetches the storage account key with the engineer's `az login`, so there's nothing to deploy and no secret to store.
+We first built this as an endpoint in the dev live-service function app. We dropped that: only engineers with access to dev could use it anyway, which a local tool gives them without a deployment, and it added a secret and an unrelated feature to a product app.
 
-We first built this as an endpoint in the dev live-service function app. We dropped that because only engineers with access to dev could use it anyway, which a local tool gives them without a deployment. It also added a secret and an unrelated feature to a product app.
+### 4. Backfill
 
-### 5. Backfill and reconcile scripts
+To record what's running now, without waiting for deploys:
 
-`scripts/sbom-backfill.sh` (SBOMs for `main-latest` or for a list of deployed tags) and `scripts/sbom-list-deployed.sh` (what's running in an environment, from the web and function apps' container settings). Run by a person with their own login. Useful to rebuild the tables or to check the recorder hasn't drifted.
+```sh
+scripts/sbom-list-deployed.sh --subscription <environment subscription> > prod.txt   # signed in to that environment's tenant
+scripts/sbom-apply-records.sh --tag prod --list prod.txt --auth-mode key            # signed in to defradev
+```
+
+`--dry-run` shows what would be scanned and written. `--auth-mode key` uses your own sign-in to fetch the storage key.
 
 ## Decisions and why
 
 | Decision | Why |
 |---|---|
-| **Trivy**, pinned by digest | Compared with Syft on real images: same NuGet package results, correct versions for the Functions host's assemblies, a quarter of the size and twice as fast. Needs no vulnerability database to make an SBOM. Runs as a container, so nothing to install on agents. |
+| **Trivy**, pinned by digest | Compared with Syft on real images: the same NuGet packages, correct versions for the Functions host's assemblies, a quarter of the size and twice as fast. Needs no vulnerability database to make an SBOM. Runs as a container, so nothing to install on agents. |
 | **CycloneDX** | What CDP stores and searches. |
-| SBOMs at build time for `main` only | Main is what reaches dev4 and most environments. Branch builds are numerous and mostly never deployed. |
-| Recorder pulls daily instead of deploys pushing | Keeps preprod and prod free of any defradev access. A day's delay is fine for vulnerability questions. |
+| Pipelines tag their runs; a daily recorder does the rest | Keeps preprod and prod free of any defradev access, and builds and deploys free of any SBOM work. A day's delay is fine for vulnerability questions. |
+| Run tags, not artifacts | One REST call returns every run's tags, so there's nothing to download, and a re-run job can tag again without a name clash. |
+| SBOMs only for images that were built on main or deployed | Branch builds are numerous and mostly never deployed. |
 | Build tag as the version | Unique, sortable, always present, and the same tag in every registry. |
-| One version per repository per tag | Matches CDP. Known gap: an app deployed twice from one repository with different tags (e.g. two function apps from one image repository) records only the last. |
+| One version per repository per tag | Matches CDP. Known gap: two apps deployed from one repository with different tags record only the last. |
 | `teamId` as a pipeline parameter | Declares ownership next to the code that builds it, so search results can be raised with the owning team. |
 | `AZD-RWD-DEV1-APP`, login auth | The minimal service connection, not the broad `AZD-RWD-DEV1`. |
 
 ## What we know about the estate
 
-- Build tags: `<branch>-<BuildNumber>`, `<branch>-<sha>`, and `main-latest`. Migration images use a `-database-migrations` suffix.
+- Build tags: `<branch>-<BuildNumber>`, `<branch>-<sha>`, and `main-latest`. Migration images use a `-database-migrations` suffix and aren't recorded.
 - Prod mostly runs release-branch images (`v<x.y>-<name>-<BuildNumber>`), not main builds. Preprod and prod run nearly the same set.
-- `az acr manifest show-metadata` by tag returns only the digest, so finding all tags on an image takes a second call by digest.
-- Images built with `Docker@2` carry labels for the source repo and commit, which Trivy records. That's how a deploy-time scan learns its `repo` and `gitSha`.
+- App deploy pipelines pass the repository and sometimes the image tag as runtime variables (`$(acr.repositoryName)`), which is why the record step takes them through `env`.
+- Images built with `Docker@2` carry labels for the source repo and commit, which Trivy records.
 
-## Permissions needed
+## Before it runs
 
-| Who | Needs |
+| What | Who |
 |---|---|
-| `AZD-RWD-DEV1-APP` service connection | Storage Blob Data Contributor and Storage Table Data Contributor on `devrwdinfsa1401` (or on the container and two tables); pull from `devrwdinfac1401`. Authorised for every app's build pipeline and the recorder pipeline. |
-| Recorder pipeline's build service | Read builds and artifacts of the deploy pipelines. |
-| Engineers using the search | List keys on `devrwdinfsa1401`. |
+| `AZD-RWD-DEV1-APP`'s identity has Storage Blob Data Contributor and **Storage Table Data Contributor** on `devrwdinfsa1401` (or on the `sboms` container and the two tables), and can pull from `devrwdinfac1401` | Service connection owners |
+| Create the recorder pipeline from `pipelines/sbom-recorder.yaml` on main, in the same Azure DevOps project as the app pipelines, and permit it to use `AZD-RWD-DEV1-APP` | Us |
+| Set `teamId` in each app's build pipeline | Each team |
 
-## Testing plan
+## Testing
 
-Before building components 1–3, one throwaway manual pipeline on a branch, with every check reporting pass or fail separately:
+Done before this PR, against the real registry and storage:
+- The record step's script, including refusing values with `;` or `=`.
+- The collector, on a saved API response: keeps records in the window, drops malformed ones and duplicates, and sorts oldest first.
+- The apply script, as a dry run against real records: resolves deployed `main-<sha>` and branch tags to build tags, finds owners, warns about images that aren't in the registry. The Trivy remote scan was also run on its own.
 
-- **SSV3 + `AZD-RWD-DEV1-APP`:** write, read and delete a test blob in `sboms`; upsert and delete a test row in `SbomTags`; read a digest from the dev ACR; get an ACR token and run a Trivy remote scan of one image.
-- **SSV5, no service connection:** publish a test `sbom-deployment` artifact and tag the run.
-- **SSV3 with `System.AccessToken`:** find that run by tag and download the artifact through the REST API, to prove the recorder can see deploy runs.
-
-Then, per component: run a main build of one app with the feature-branch templates; deploy it to tst; run the recorder by hand; check with `sbom-search`.
-
-The read-only `service-connection-check` pipeline in epr-platform already checks what `-APP` connections can do, so these checks could be added there.
+After merging:
+1. Run the recorder by hand with **Dry run** ticked. This checks that it can read runs and the registry.
+2. Run it for real after one main build and one tst deploy of an app on the new templates, then search for that app with `sbom-search`.
 
 ## Open questions
 
-- Are all deploy pipelines in the same Azure DevOps project as the recorder would be? If not, the build service needs read access across projects.
 - Set `teamId` in every app's build pipeline: which team owns each repository?
-- Retention: keep every main build's SBOM, or prune versions no tag points at after a while?
+- Retention: keep every SBOM, or prune versions no tag points at after a while?
