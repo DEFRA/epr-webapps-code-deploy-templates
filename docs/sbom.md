@@ -121,24 +121,6 @@ scripts/sbom-apply-records.sh --tag prod --list prod.txt --auth-mode key        
 - App deploy pipelines pass the repository and sometimes the image tag as runtime variables (`$(acr.repositoryName)`), which is why the record step takes them through `env`.
 - Images built with `Docker@2` carry labels for the source repo and commit, which Trivy records.
 
-## Before it runs
-
-| What | Who |
-|---|---|
-| `AZD-RWD-DEV1`'s identity can list `devrwdinfsa1401`'s keys and pull from `devrwdinfac1401` | Service connection owners |
-| Create the recorder pipeline from `pipelines/sbom-recorder.yaml` on main, in the same Azure DevOps project as the app pipelines, and permit it to use `AZD-RWD-DEV1` | Us |
-
-## Testing
-
-Done before this PR, against the real registry and storage:
-- The record step's script, including refusing values with `;` or `=`.
-- The collector, on a saved API response: keeps records in the window, drops malformed ones and duplicates, and sorts oldest first.
-- The apply script, as a dry run against real records: resolves deployed `main-<sha>` and branch tags to build tags, warns about images that aren't in the registry. The Trivy remote scan was also run on its own.
-
-After merging:
-1. Run the recorder by hand with **Dry run** ticked. This checks that it can read runs and the registry.
-2. Run it for real after one main build and one tst deploy of an app on the new templates, then search for that app with `sbom-search`.
-
 ## Open questions
 
 - Retention: keep every SBOM, or prune versions no tag points at after a while?
