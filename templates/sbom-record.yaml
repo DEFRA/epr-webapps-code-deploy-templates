@@ -1,0 +1,39 @@
+# Notes on the pipeline run which image it built or deployed, for SBOM search. The daily SBOM recorder
+# (pipelines/sbom-recorder.yaml) reads these notes, makes any missing SBOMs and records what runs where.
+# See docs/sbom.md.
+#
+# The note is two run tags: 'sbom-record', which the recorder searches for, and
+# 'sbom;tag=<tag>;repo=<repository>;image=<image tag>;at=<unix time>'.
+# Needs no Azure access, so it works on any agent with any environment's service connection, and it
+# never fails the job.
+parameters:
+  - name: tag # what the image is now: latest (the newest main build), dev4, tst, preprod or prod
+    type: string
+  - name: repositoryName # ACR repository
+    type: string
+  - name: imageTag
+    type: string
+  - name: condition
+    type: string
+    default: succeeded()
+
+steps:
+  - bash: |
+      set -euo pipefail
+      for value in "$TAG" "$REPOSITORY" "$IMAGE_TAG"; do
+        if [[ "$value" == *[\;=]* ]]; then
+          echo "##vso[task.logissue type=warning;]Not recorded for SBOM search: '$value' contains ';' or '='."
+          exit 0
+        fi
+      done
+      record="sbom;tag=${TAG};repo=${REPOSITORY};image=${IMAGE_TAG};at=$(date -u +%s)"
+      echo "Recording for SBOM search: ${record}"
+      echo "##vso[build.addbuildtag]sbom-record"
+      echo "##vso[build.addbuildtag]${record}"
+    displayName: 'Record ${{ parameters.tag }} for SBOM search'
+    condition: ${{ parameters.condition }}
+    continueOnError: true
+    env:
+      TAG: ${{ lower(parameters.tag) }}
+      REPOSITORY: ${{ parameters.repositoryName }}
+      IMAGE_TAG: ${{ parameters.imageTag }}

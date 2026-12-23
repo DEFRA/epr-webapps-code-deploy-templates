@@ -1,0 +1,72 @@
+# SBOM recorder: once a day, records what each pipeline run built or deployed in the SBOM storage account,
+# for SBOM search. Build and deploy pipelines only note it on their run (templates/sbom-record.yaml), so
+# this is the one pipeline that needs access to the storage account and the dev ACR. See docs/sbom.md.
+#
+# Set up as a pipeline in the same Azure DevOps project as the app pipelines, from this file on main.
+# It uses the AZD-RWD-DEV1 service connection, whose identity needs to list devrwdinfsa1401's keys (the
+# recorder writes with the account key) and pull from devrwdinfac1401.
+trigger: none
+pr: none
+
+schedules:
+  - cron: '0 6 * * *'
+    displayName: Daily at 06:00 UTC
+    branches:
+      include:
+        - main
+    always: true
+
+parameters:
+  - name: sinceDays
+    displayName: Records made in the last N days (re-recording is harmless)
+    type: number
+    default: 3
+  - name: dryRun
+    displayName: Dry run (read only)
+    type: boolean
+    default: false
+
+variables:
+  - name: sbomStorageAccount
+    value: devrwdinfsa1401
+  - name: sbomRegistry
+    value: devrwdinfac1401
+  - name: dryRunArgument
+    ${{ if eq(parameters.dryRun, true) }}:
+      value: --dry-run
+    ${{ else }}:
+      value: ''
+
+pool:
+  name: DEFRA-COMMON-UBUNTU-SSV3
+
+jobs:
+  - job: Record
+    displayName: Record SBOMs and deployments
+    timeoutInMinutes: 60
+    steps:
+      - checkout: self
+
+      - bash: |
+          set -euo pipefail
+          scripts/sbom-collect-records.sh --since-days ${{ parameters.sinceDays }} > "$(Agent.TempDirectory)/sbom-records.tsv"
+          echo "$(wc -l < "$(Agent.TempDirectory)/sbom-records.tsv") records:"
+          cat "$(Agent.TempDirectory)/sbom-records.tsv"
+        displayName: Collect records from pipeline runs
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+      - task: AzureCLI@2
+        displayName: Record them for SBOM search
+        inputs:
+          azureSubscription: AZD-RWD-DEV1
+          scriptType: bash
+          scriptLocation: scriptPath
+          scriptPath: scripts/sbom-apply-records.sh
+          arguments: >-
+            --records "$(Agent.TempDirectory)/sbom-records.tsv"
+            --storage-account $(sbomStorageAccount)
+            --registry $(sbomRegistry)
+            --auth-mode key
+            $(dryRunArgument)
+          workingDirectory: $(Build.SourcesDirectory)
