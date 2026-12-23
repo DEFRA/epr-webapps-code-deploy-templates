@@ -71,7 +71,7 @@ Not recorded: manual deploys to dev environments (`envToDeploy: development` doe
 
 ### 2. SBOM recorder: `pipelines/sbom-recorder.yaml`
 
-A scheduled pipeline, daily at 06:00 UTC, on SSV3 with the `AZD-RWD-DEV1-APP` connection:
+A scheduled pipeline, daily at 06:00 UTC, on SSV3 with the `AZD-RWD-DEV1` connection, writing to storage with the account key:
 
 1. `scripts/sbom-collect-records.sh` lists runs tagged `sbom-record` through the Azure DevOps REST API and keeps the records made in the last 3 days, oldest first. Runs can wait days for approval before they deploy, so it looks at runs queued up to 30 days earlier and goes by the record's own time.
 2. `scripts/sbom-apply-records.sh` handles each record:
@@ -112,7 +112,7 @@ scripts/sbom-apply-records.sh --tag prod --list prod.txt --auth-mode key        
 | Build tag as the version | Unique, sortable, always present, and the same tag in every registry. |
 | One version per repository per tag | Matches CDP. Known gap: two apps deployed from one repository with different tags record only the last. |
 | Owners in one file in `sbom-search` | One place to see and change who owns what, without a change to every app's pipeline. |
-| `AZD-RWD-DEV1-APP`, login auth | The minimal service connection, not the broad `AZD-RWD-DEV1`. |
+| `AZD-RWD-DEV1`, account key | The existing dev connection already has what the recorder needs, so it needs no new role assignments. The key is fetched at the start of each run and masked in the log. |
 
 ## What we know about the estate
 
@@ -125,8 +125,8 @@ scripts/sbom-apply-records.sh --tag prod --list prod.txt --auth-mode key        
 
 | What | Who |
 |---|---|
-| `AZD-RWD-DEV1-APP`'s identity has Storage Blob Data Contributor and **Storage Table Data Contributor** on `devrwdinfsa1401` (or on the `sboms` container and the `SbomTags` table), and can pull from `devrwdinfac1401` | Service connection owners |
-| Create the recorder pipeline from `pipelines/sbom-recorder.yaml` on main, in the same Azure DevOps project as the app pipelines, and permit it to use `AZD-RWD-DEV1-APP` | Us |
+| `AZD-RWD-DEV1`'s identity can list `devrwdinfsa1401`'s keys and pull from `devrwdinfac1401` | Service connection owners |
+| Create the recorder pipeline from `pipelines/sbom-recorder.yaml` on main, in the same Azure DevOps project as the app pipelines, and permit it to use `AZD-RWD-DEV1` | Us |
 
 ## Testing
 

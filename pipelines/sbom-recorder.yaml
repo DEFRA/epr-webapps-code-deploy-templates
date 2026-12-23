@@ -3,8 +3,8 @@
 # this is the one pipeline that needs access to the storage account and the dev ACR. See docs/sbom.md.
 #
 # Set up as a pipeline in the same Azure DevOps project as the app pipelines, from this file on main.
-# It needs the AZD-RWD-DEV1-APP service connection, whose identity needs Storage Blob Data Contributor and
-# Storage Table Data Contributor on devrwdinfsa1401 and pull access to devrwdinfac1401.
+# It uses the AZD-RWD-DEV1 service connection, whose identity needs to list devrwdinfsa1401's keys (the
+# recorder writes with the account key) and pull from devrwdinfac1401.
 trigger: none
 pr: none
 
@@ -59,7 +59,7 @@ jobs:
       - task: AzureCLI@2
         displayName: Record them for SBOM search
         inputs:
-          azureSubscription: AZD-RWD-DEV1-APP
+          azureSubscription: AZD-RWD-DEV1
           scriptType: bash
           scriptLocation: scriptPath
           scriptPath: scripts/sbom-apply-records.sh
@@ -67,5 +67,6 @@ jobs:
             --records "$(Agent.TempDirectory)/sbom-records.tsv"
             --storage-account $(sbomStorageAccount)
             --registry $(sbomRegistry)
+            --auth-mode key
             $(dryRunArgument)
           workingDirectory: $(Build.SourcesDirectory)

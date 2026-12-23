@@ -16,7 +16,8 @@
 #
 # Options:
 #   --auth-mode login|key  login (default): the signed-in identity needs Storage Blob and Table Data Contributor.
-#                          key: fetches the account key with your az login, which needs rights to list keys.
+#                          key: fetches the account key with the signed-in identity, which needs rights to
+#                          list keys. The recorder pipeline uses this.
 #   --storage-account NAME (default devrwdinfsa1401)    --registry NAME (default devrwdinfac1401)
 #   --trivy-image IMAGE    --dry-run: read only; print what would be scanned and written
 #
@@ -68,6 +69,7 @@ warn() { if in_pipeline; then echo "##vso[task.logissue type=warning;]$*"; else 
 if [[ "$auth_mode" == key ]]; then
   AZURE_STORAGE_KEY=$(az storage account keys list --account-name "$account" --query '[0].value' -o tsv --only-show-errors)
   export AZURE_STORAGE_KEY
+  if [[ -n "${TF_BUILD:-}" ]]; then echo "##vso[task.setsecret]${AZURE_STORAGE_KEY}"; fi
 fi
 storage=(--auth-mode "$auth_mode" --account-name "$account" --only-show-errors)
 
