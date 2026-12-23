@@ -3,7 +3,7 @@
 # See docs/sbom.md.
 #
 # The note is two run tags: 'sbom-record', which the recorder searches for, and
-# 'sbom;tag=<tag>;repo=<repository>;image=<image tag>;at=<unix time>[;team=<team>]'.
+# 'sbom;tag=<tag>;repo=<repository>;image=<image tag>;at=<unix time>'.
 # Needs no Azure access, so it works on any agent with any environment's service connection, and it
 # never fails the job.
 parameters:
@@ -13,9 +13,6 @@ parameters:
     type: string
   - name: imageTag
     type: string
-  - name: teamId # who owns the repository, if known
-    type: string
-    default: ''
   - name: condition
     type: string
     default: succeeded()
@@ -23,14 +20,13 @@ parameters:
 steps:
   - bash: |
       set -euo pipefail
-      for value in "$TAG" "$REPOSITORY" "$IMAGE_TAG" "$TEAM"; do
+      for value in "$TAG" "$REPOSITORY" "$IMAGE_TAG"; do
         if [[ "$value" == *[\;=]* ]]; then
           echo "##vso[task.logissue type=warning;]Not recorded for SBOM search: '$value' contains ';' or '='."
           exit 0
         fi
       done
       record="sbom;tag=${TAG};repo=${REPOSITORY};image=${IMAGE_TAG};at=$(date -u +%s)"
-      if [[ -n "$TEAM" ]]; then record+=";team=${TEAM}"; fi
       echo "Recording for SBOM search: ${record}"
       echo "##vso[build.addbuildtag]sbom-record"
       echo "##vso[build.addbuildtag]${record}"
@@ -41,4 +37,3 @@ steps:
       TAG: ${{ lower(parameters.tag) }}
       REPOSITORY: ${{ parameters.repositoryName }}
       IMAGE_TAG: ${{ parameters.imageTag }}
-      TEAM: ${{ parameters.teamId }}

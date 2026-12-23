@@ -20,10 +20,10 @@ It mirrors the [CDP SBOM explorer](https://github.com/DEFRA/cdp-sbom-explorer-ba
  ───────────────────────────────────────         ────────────────────────────────        ─────────
  main build ─────────── tag run: latest  ──┐     1. find runs tagged sbom-record         sbom-search
  dev4 deploy (in build) tag run: dev4    ──┼──►  2. scan images with no SBOM yet  ──►   (local container)
- tst / preprod / prod   tag run: <env>   ──┘     3. write SbomTags, SbomServices         GET /search
+ tst / preprod / prod   tag run: <env>   ──┘     3. write SbomTags                       GET /search
                         (no Azure access)                    │                               ▲
                                                              ▼                               │
-                                                    devrwdinfsa1401: sboms, SbomTags, SbomServices
+                                                    devrwdinfsa1401: sboms, SbomTags
 ```
 
 Azure DevOps is the bridge between tenants: every pipeline can tag its own run, and a pipeline on the dev side can read those tags with `System.AccessToken`. Only the recorder touches Azure, so it's the only pipeline that needs permissions on the storage account and the dev ACR.
@@ -46,28 +46,24 @@ All in `devrwdinfsa1401`, created and backfilled with what ran in each environme
 
 One version per repository per tag, as in CDP. `latest` is the newest main build.
 
-### Table `SbomServices`: who owns what
+### Who owns what
 
-| PartitionKey | RowKey | repo | team |
-|---|---|---|---|
-| `service` | ACR repository | source repo | team id |
+Not stored here: `services.json` in `sbom-search` lists each ACR repository with its GitHub repo and owning team. Changing an owner is a PR there.
 
 ## Components
 
 ### 1. Pipelines note what they built or deployed: `templates/sbom-record.yaml`
 
 A single step that adds two tags to its pipeline run: `sbom-record`, and
-`sbom;tag=<tag>;repo=<ACR repository>;image=<image tag>;at=<unix time>[;team=<team>]`. It needs no service connection or network access, takes no time, and has `continueOnError`.
+`sbom;tag=<tag>;repo=<ACR repository>;image=<image tag>;at=<unix time>`. It needs no service connection or network access, takes no time, and has `continueOnError`.
 
 | Where | Tag | Image tag | When |
 |---|---|---|---|
-| `epr-build-pipeline.yaml`, after the image is pushed | `latest`, with `team` | `main-<BuildNumber>` | main builds only |
+| `epr-build-pipeline.yaml`, after the image is pushed | `latest` | `main-<BuildNumber>` | main builds only |
 | `epr-build-pipeline.yaml`, after the dev4 deploy | `dev4` | `main-<BuildNumber>` | main builds only |
 | `epr-deployment-pipeline.yaml`, `epr-funcs-deployment-pipeline.yaml`, after the deploy | `tst`, `preprod` or `prod` (from `envToDeploy`) | the deployed tag | those environments only |
 
-New parameters:
-- `epr-build-pipeline.yaml`: `teamId` (each app should set it) and `recordForSbomSearch` (default true).
-- The deploy templates: `recordForSbomSearch` (default true).
+New parameter: `recordForSbomSearch` (default true) on `epr-build-pipeline.yaml` and the deploy templates.
 
 App pipelines need no other change.
 
@@ -81,7 +77,7 @@ A scheduled pipeline, daily at 06:00 UTC, on SSV3 with the `AZD-RWD-DEV1-APP` co
 2. `scripts/sbom-apply-records.sh` handles each record:
    - Look up the image's digest in the dev ACR, then the build tag on that digest (`show-metadata` by tag gives the digest; by digest, all its tags).
    - If that build tag has no stored SBOM, scan the image in the registry with Trivy (`--image-src remote`), take `repo` and `gitSha` from the image's labels, and upload it.
-   - Write the `SbomTags` row and, for a record with a team, the `SbomServices` row.
+   - Write the `SbomTags` row.
 
 Re-recording is harmless, so the 3-day window means a missed day or two catches up by itself. Run it by hand with a longer window if it's been off for longer. A record that fails (image not found, scan failed) is a warning. The run fails only if every record failed.
 
@@ -89,7 +85,7 @@ Main builds aren't scanned in the build: the recorder scans them the next mornin
 
 ### 3. Search: `sbom-search` in epr-platform
 
-A local container: `./run.sh` signs the engineer in to defradev and starts `GET http://localhost:8080/search`, with the same parameters and JSON as CDP's `/search`. It reads the tables on every request and caches parsed SBOMs. It reads storage with the account key, fetched with the engineer's own sign-in, so nothing is deployed and no secret is stored.
+A local container: `./run.sh` signs the engineer in to defradev and starts `GET http://localhost:8080/search`, with the same parameters and JSON as CDP's `/search`. It reads `SbomTags` on every request and caches parsed SBOMs. It reads storage with the account key, fetched with the engineer's own sign-in, so nothing is deployed and no secret is stored.
 
 We first built this as an endpoint in the dev live-service function app. We dropped that: only engineers with access to dev could use it anyway, which a local tool gives them without a deployment, and it added a secret and an unrelated feature to a product app.
 
@@ -115,7 +111,7 @@ scripts/sbom-apply-records.sh --tag prod --list prod.txt --auth-mode key        
 | SBOMs only for images that were built on main or deployed | Branch builds are numerous and mostly never deployed. |
 | Build tag as the version | Unique, sortable, always present, and the same tag in every registry. |
 | One version per repository per tag | Matches CDP. Known gap: two apps deployed from one repository with different tags record only the last. |
-| `teamId` as a pipeline parameter | Declares ownership next to the code that builds it, so search results can be raised with the owning team. |
+| Owners in one file in `sbom-search` | One place to see and change who owns what, without a change to every app's pipeline. |
 | `AZD-RWD-DEV1-APP`, login auth | The minimal service connection, not the broad `AZD-RWD-DEV1`. |
 
 ## What we know about the estate
@@ -129,16 +125,15 @@ scripts/sbom-apply-records.sh --tag prod --list prod.txt --auth-mode key        
 
 | What | Who |
 |---|---|
-| `AZD-RWD-DEV1-APP`'s identity has Storage Blob Data Contributor and **Storage Table Data Contributor** on `devrwdinfsa1401` (or on the `sboms` container and the two tables), and can pull from `devrwdinfac1401` | Service connection owners |
+| `AZD-RWD-DEV1-APP`'s identity has Storage Blob Data Contributor and **Storage Table Data Contributor** on `devrwdinfsa1401` (or on the `sboms` container and the `SbomTags` table), and can pull from `devrwdinfac1401` | Service connection owners |
 | Create the recorder pipeline from `pipelines/sbom-recorder.yaml` on main, in the same Azure DevOps project as the app pipelines, and permit it to use `AZD-RWD-DEV1-APP` | Us |
-| Set `teamId` in each app's build pipeline | Each team |
 
 ## Testing
 
 Done before this PR, against the real registry and storage:
 - The record step's script, including refusing values with `;` or `=`.
 - The collector, on a saved API response: keeps records in the window, drops malformed ones and duplicates, and sorts oldest first.
-- The apply script, as a dry run against real records: resolves deployed `main-<sha>` and branch tags to build tags, finds owners, warns about images that aren't in the registry. The Trivy remote scan was also run on its own.
+- The apply script, as a dry run against real records: resolves deployed `main-<sha>` and branch tags to build tags, warns about images that aren't in the registry. The Trivy remote scan was also run on its own.
 
 After merging:
 1. Run the recorder by hand with **Dry run** ticked. This checks that it can read runs and the registry.
@@ -146,5 +141,4 @@ After merging:
 
 ## Open questions
 
-- Set `teamId` in every app's build pipeline: which team owns each repository?
 - Retention: keep every SBOM, or prune versions no tag points at after a while?

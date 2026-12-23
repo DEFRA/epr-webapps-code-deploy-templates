@@ -2,7 +2,7 @@
 # Collects the SBOM records that templates/sbom-record.yaml noted on pipeline runs, and prints the ones
 # made in the last N days, oldest first, one per line, tab-separated:
 #
-#   <unix time>  <tag>  <ACR repository>  <image tag>  <team, or ->
+#   <unix time>  <tag>  <ACR repository>  <image tag>
 #
 # for scripts/sbom-apply-records.sh. Run by pipelines/sbom-recorder.yaml, which gives it the job's
 # access token; reads pipeline runs in the recorder's own Azure DevOps project.
@@ -55,5 +55,5 @@ if [[ -n "$builds_json" ]]; then tags "$builds_json"; else fetch_tags; fi \
       | (split(";")[1:] | map(capture("^(?<k>[^=]+)=(?<v>.*)$") | {(.k): .v}) | add) as $r
       | select($r.tag and $r.repo and $r.image and ($r.at // "" | test("^[0-9]+$")))
       | select(($r.at | tonumber) >= $since)
-      | [$r.at, $r.tag, $r.repo, $r.image, ($r.team // "-")] | @tsv' \
+      | [$r.at, $r.tag, $r.repo, $r.image] | @tsv' \
   | sort -t$'\t' -k1,1n -k2 | uniq

@@ -7,7 +7,7 @@
 #   1. Find the image in the dev ACR by its tag, and the build tag (<branch>-<BuildNumber>) on the same
 #      digest that its SBOM is stored under: sboms/<repository>/<build tag>/sbom.json.gz.
 #   2. If no SBOM is stored, scan the image in the registry with Trivy and upload one.
-#   3. Write the SbomTags row and, if the record names a team, the SbomServices row.
+#   3. Write the SbomTags row. (Who owns each repository is declared in sbom-search's services.json.)
 #
 # Usage:
 #   scripts/sbom-apply-records.sh [options] --records FILE     # from scripts/sbom-collect-records.sh
@@ -50,13 +50,13 @@ done
 for tool in az jq; do command -v "$tool" >/dev/null || { echo "error: $tool is required" >&2; exit 2; }; done
 [[ "$auth_mode" == login || "$auth_mode" == key ]] || { echo "error: --auth-mode is login or key" >&2; exit 2; }
 
-# Records as tab-separated lines: <unix time> <tag> <repository> <image tag> <team or ->
+# Records as tab-separated lines: <unix time> <tag> <repository> <image tag>
 if [[ -n "$records_file" ]]; then
   records=$(grep -v '^[[:space:]]*$' "$records_file" || true)
 elif [[ -n "$list_tag" && -n "$list_file" ]]; then
   now=$(date -u +%s)
   records=$(grep -E '^[^=#[:space:]]+=[^[:space:]]+$' "$list_file" \
-    | awk -F= -v t="$list_tag" -v at="$now" '{ printf "%s\t%s\t%s\t%s\t-\n", at, t, $1, $2 }' || true)
+    | awk -F= -v t="$list_tag" -v at="$now" '{ printf "%s\t%s\t%s\t%s\n", at, t, $1, $2 }' || true)
 else
   echo "error: give --records FILE, or --tag TAG with --list FILE" >&2
   exit 2
@@ -107,7 +107,7 @@ scan_and_upload() {
 }
 
 recorded=0 failed=0
-while IFS=$'\t' read -r -u 3 at tag repository image_tag team; do
+while IFS=$'\t' read -r -u 3 at tag repository image_tag; do
   [[ -n "$repository" ]] || continue
   tag=$(tr '[:upper:]' '[:lower:]' <<<"$tag")
 
@@ -141,21 +141,12 @@ while IFS=$'\t' read -r -u 3 at tag repository image_tag team; do
     fi
   fi
 
-  # 3. What runs where, and who owns it.
+  # 3. What runs where.
   echo "${tag}: ${repository} = ${version}$([[ "$image_tag" != "$version" ]] && echo " (deployed as ${image_tag})")"
   if [[ "$dry_run" != true ]]; then
     az storage entity insert "${storage[@]}" --table-name SbomTags --if-exists replace -o none \
       --entity "PartitionKey=${tag}" "RowKey=${repository}" "version=${version}" "deployedTag=${image_tag}" \
                "digest=${digest}" "recordedAt=$(date -u -d "@${at}" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$at" +%Y-%m-%dT%H:%M:%SZ)"
-  fi
-  if [[ -n "$team" && "$team" != '-' ]]; then
-    source_repo=$(az storage blob metadata show "${storage[@]}" --container-name sboms \
-      --name "$(blob_name "$repository" "$version")" --query repo -o tsv 2>/dev/null || true)
-    echo "  owner: ${team} (${source_repo:-source repo unknown})"
-    if [[ "$dry_run" != true ]]; then
-      az storage entity insert "${storage[@]}" --table-name SbomServices --if-exists replace -o none \
-        --entity "PartitionKey=service" "RowKey=${repository}" "repo=${source_repo:-unknown}" "team=${team}"
-    fi
   fi
   recorded=$((recorded + 1))
 done 3<<<"$records"
